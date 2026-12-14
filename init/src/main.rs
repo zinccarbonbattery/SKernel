@@ -1,3 +1,4 @@
+// init file, loaded by kernel
 #![no_std]
 #![no_main]
 
