@@ -5,10 +5,10 @@ use core::arch::{asm, global_asm};
 use core::panic::PanicInfo;
 
 #[repr(align(16))]
-struct Stack([u8; 8192]);
+struct Stack([u8; 32768]);
 
 #[no_mangle]
-static mut INIT_STACK: Stack = Stack([0; 8192]);
+static mut INIT_STACK: Stack = Stack([0; 32768]);
 #[no_mangle]
 static mut FB_ADDR: u64 = 0;
 #[no_mangle]
@@ -22,22 +22,117 @@ static mut FB_BPP: u64 = 0;
 #[no_mangle]
 static mut FB_IS_BGR: u64 = 0;
 
-const MARGIN_X: usize = 20;
+const MAX_W: usize = 800;
+const MAX_H: usize = 600;
+const TOPBAR_H: usize = 22;
+const TITLE_H: usize = 16;
 const LINE_H: usize = 10;
-const HIST_CAP: usize = 8;
-const LINE_CAP: usize = 128;
+const LINE_CAP: usize = 96;
+const TERM_LINES: usize = 14;
+const PAINT_W: usize = 240;
+const PAINT_H: usize = 140;
+const CUR_W: isize = 12;
+const CUR_H: isize = 14;
 
-static mut CX: usize = MARGIN_X;
-static mut CY: usize = 104;
-static mut TOP_LIMIT: usize = 100;
+static mut BACKBUF: [u32; MAX_W * MAX_H] = [0; MAX_W * MAX_H];
+static mut SCENE_DIRTY: bool = true;
+
 static mut SHIFT_DOWN: bool = false;
 static mut E0_PREFIX: bool = false;
 static mut ESC_STATE: u8 = 0;
 
-static mut HISTORY: [[u8; LINE_CAP]; HIST_CAP] = [[0; LINE_CAP]; HIST_CAP];
-static mut HIST_LENS: [usize; HIST_CAP] = [0; HIST_CAP];
-static mut HIST_COUNT: usize = 0;
-static mut HIST_HEAD: usize = 0;
+static mut MOUSE_X: isize = 320;
+static mut MOUSE_Y: isize = 200;
+static mut PREV_MOUSE_X: isize = 320;
+static mut PREV_MOUSE_Y: isize = 200;
+static mut MOUSE_BTN: u8 = 0;
+static mut PREV_BTN: u8 = 0;
+static mut MOUSE_PKT: [u8; 3] = [0; 3];
+static mut MOUSE_PKT_IDX: usize = 0;
+
+static mut DRAG_WIN: Option<usize> = None;
+static mut DRAG_OFF_X: isize = 0;
+static mut DRAG_OFF_Y: isize = 0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppKind {
+    Terminal = 0,
+    SysMon = 1,
+    Paint = 2,
+    Snake = 3,
+}
+
+#[derive(Clone, Copy)]
+struct Window {
+    app: AppKind,
+    x: isize,
+    y: isize,
+    w: usize,
+    h: usize,
+    open: bool,
+    minimized: bool,
+}
+
+static mut WINDOWS: [Window; 4] = [
+    Window {
+        app: AppKind::Terminal,
+        x: 24,
+        y: 36,
+        w: 440,
+        h: 210,
+        open: true,
+        minimized: false,
+    },
+    Window {
+        app: AppKind::SysMon,
+        x: 484,
+        y: 36,
+        w: 270,
+        h: 170,
+        open: true,
+        minimized: false,
+    },
+    Window {
+        app: AppKind::Paint,
+        x: 24,
+        y: 266,
+        w: 264,
+        h: 182,
+        open: false,
+        minimized: false,
+    },
+    Window {
+        app: AppKind::Snake,
+        x: 310,
+        y: 266,
+        w: 268,
+        h: 210,
+        open: false,
+        minimized: false,
+    },
+];
+
+static mut Z_ORDER: [usize; 4] = [2, 3, 1, 0];
+
+static mut TERM_BUF: [[u8; LINE_CAP]; TERM_LINES] = [[0; LINE_CAP]; TERM_LINES];
+static mut TERM_LENS: [usize; TERM_LINES] = [0; TERM_LINES];
+static mut TERM_COUNT: usize = 0;
+static mut TERM_INPUT: [u8; LINE_CAP] = [0; LINE_CAP];
+static mut TERM_IN_LEN: usize = 0;
+static mut TERM_INITED: bool = false;
+
+static mut PAINT_CANVAS: [u8; PAINT_W * PAINT_H] = [0; PAINT_W * PAINT_H];
+static mut PAINT_COLOR: u8 = 1;
+
+static mut SNAKE_SX: isize = 8;
+static mut SNAKE_SY: isize = 6;
+static mut SNAKE_DX: isize = 1;
+static mut SNAKE_DY: isize = 0;
+static mut SNAKE_FX: isize = 14;
+static mut SNAKE_FY: isize = 6;
+static mut SNAKE_SCORE: u64 = 0;
+static mut SNAKE_RNG: u64 = 0x5A17_39B1_C0DE_1234;
+static mut SNAKE_TICK: u32 = 0;
 
 global_asm!(
     ".global _start",
@@ -51,10 +146,10 @@ global_asm!(
     "    mov [rip + FB_STRIDE], rcx",
     "    mov [rip + FB_BPP], r8",
     "    mov [rip + FB_IS_BGR], r9",
-    "    lea rsp, [rip + INIT_STACK + 8192]",
+    "    lea rsp, [rip + INIT_STACK + 32768]",
     "    and rsp, -16",
     "    xor ebp, ebp",
-    "    call shell_main",
+    "    call comp_main",
     "2:",
     "    cli",
     "    hlt",
@@ -73,21 +168,9 @@ unsafe fn inb(port: u16) -> u8 {
     ret
 }
 
-#[inline(always)]
-unsafe fn outl(port: u16, val: u32) {
-    asm!("out dx, eax", in("dx") port, in("eax") val, options(nomem, nostack, preserves_flags));
-}
-
-#[inline(always)]
-unsafe fn inl(port: u16) -> u32 {
-    let ret: u32;
-    asm!("in eax, dx", out("eax") ret, in("dx") port, options(nomem, nostack, preserves_flags));
-    ret
-}
-
 fn com1_write(b: u8) {
     unsafe {
-        for _ in 0..10_000 {
+        for _ in 0..2_000 {
             if (inb(0x3FD) & 0x20) != 0 {
                 break;
             }
@@ -96,50 +179,70 @@ fn com1_write(b: u8) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyEvent {
-    Byte(u8),
-    Up,
-    Down,
-    Left,
-    Right,
+fn com1_puts(s: &str) {
+    for &b in s.as_bytes() {
+        if b == b'\n' {
+            com1_write(b'\r');
+        }
+        com1_write(b);
+    }
 }
 
-fn com1_read_event() -> Option<KeyEvent> {
-    unsafe {
-        if (inb(0x3FD) & 0x01) == 0 {
-            return None;
-        }
-        let b = inb(0x3F8);
-        match ESC_STATE {
-            0 => {
-                if b == 0x1B {
-                    ESC_STATE = 1;
-                    None
-                } else {
-                    Some(KeyEvent::Byte(b))
-                }
-            }
-            1 => {
-                ESC_STATE = if b == b'[' { 2 } else { 0 };
-                None
-            }
-            2 => {
-                ESC_STATE = 0;
-                match b {
-                    b'A' => Some(KeyEvent::Up),
-                    b'B' => Some(KeyEvent::Down),
-                    b'C' => Some(KeyEvent::Right),
-                    b'D' => Some(KeyEvent::Left),
-                    _ => Some(KeyEvent::Byte(b)),
-                }
-            }
-            _ => {
-                ESC_STATE = 0;
-                None
-            }
+unsafe fn ps2_wait_write() {
+    for _ in 0..10_000 {
+        if (inb(0x64) & 0x02) == 0 {
+            return;
         }
     }
+}
+
+unsafe fn ps2_wait_read() -> bool {
+    for _ in 0..10_000 {
+        if (inb(0x64) & 0x01) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn mouse_init() {
+    for _ in 0..32 {
+        if (inb(0x64) & 0x01) != 0 {
+            let _ = inb(0x60);
+        } else {
+            break;
+        }
+    }
+    ps2_wait_write();
+    outb(0x64, 0xA8);
+
+    ps2_wait_write();
+    outb(0x64, 0x20);
+    if ps2_wait_read() {
+        let mut cfg = inb(0x60);
+        cfg &= !(1 << 5);
+        ps2_wait_write();
+        outb(0x64, 0x60);
+        ps2_wait_write();
+        outb(0x60, cfg);
+    }
+
+    for &cmd in &[0xF6u8, 0xF4u8] {
+        ps2_wait_write();
+        outb(0x64, 0xD4);
+        ps2_wait_write();
+        outb(0x60, cmd);
+        let _ = ps2_wait_read();
+        let _ = inb(0x60);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Char(u8),
+    MouseMove,
+    MouseDown(u8),
+    MouseUp(u8),
 }
 
 fn scancode_to_ascii(sc: u8, shift: bool) -> Option<u8> {
@@ -197,47 +300,163 @@ fn scancode_to_ascii(sc: u8, shift: bool) -> Option<u8> {
     Some(c)
 }
 
-fn ps2_try_event() -> Option<KeyEvent> {
+fn poll_event() -> Option<Event> {
     unsafe {
+        if (inb(0x3FD) & 0x01) != 0 {
+            let b = inb(0x3F8);
+            match ESC_STATE {
+                0 => {
+                    if b == 0x1B {
+                        ESC_STATE = 1;
+                        return None;
+                    }
+                    return Some(Event::Char(b));
+                }
+                1 => {
+                    ESC_STATE = if b == b'[' { 2 } else { 0 };
+                    return None;
+                }
+                2 => {
+                    ESC_STATE = 0;
+                    return match b {
+                        b'A' => Some(Event::Char(b'w')),
+                        b'B' => Some(Event::Char(b's')),
+                        b'C' => Some(Event::Char(b'd')),
+                        b'D' => Some(Event::Char(b'a')),
+                        _ => Some(Event::Char(b)),
+                    };
+                }
+                _ => {
+                    ESC_STATE = 0;
+                    return None;
+                }
+            }
+        }
+
         let st = inb(0x64);
-        if (st & 0x01) == 0 || (st & 0x20) != 0 {
+        if (st & 0x01) == 0 {
             return None;
         }
-        let sc = inb(0x60);
-        if sc == 0xE0 {
+        let data = inb(0x60);
+
+        if (st & 0x20) != 0 {
+            if MOUSE_PKT_IDX == 0 && (data & 0x08) == 0 {
+                return None;
+            }
+            MOUSE_PKT[MOUSE_PKT_IDX] = data;
+            MOUSE_PKT_IDX += 1;
+            if MOUSE_PKT_IDX < 3 {
+                return None;
+            }
+            MOUSE_PKT_IDX = 0;
+
+            let flags = MOUSE_PKT[0];
+            if (flags & 0x80) != 0 || (flags & 0x40) != 0 {
+                return None;
+            }
+
+            let dx = MOUSE_PKT[1] as i8 as isize;
+            let dy = MOUSE_PKT[2] as i8 as isize;
+            let w = (FB_WIDTH as isize).min(MAX_W as isize).max(1);
+            let h = (FB_HEIGHT as isize).min(MAX_H as isize).max(1);
+
+            let nx = (MOUSE_X + dx).clamp(0, w - 1);
+            let ny = (MOUSE_Y - dy).clamp(0, h - 1);
+            let moved = nx != MOUSE_X || ny != MOUSE_Y;
+            MOUSE_X = nx;
+            MOUSE_Y = ny;
+
+            let btn = flags & 0x07;
+            let changed = btn ^ PREV_BTN;
+            PREV_BTN = btn;
+            MOUSE_BTN = btn;
+
+            if (changed & btn) != 0 {
+                return Some(Event::MouseDown(btn));
+            }
+            if (changed & !btn) != 0 {
+                return Some(Event::MouseUp(btn));
+            }
+            if moved {
+                return Some(Event::MouseMove);
+            }
+            return None;
+        }
+
+        if data == 0xE0 {
             E0_PREFIX = true;
             return None;
         }
         if E0_PREFIX {
             E0_PREFIX = false;
-            if (sc & 0x80) != 0 {
+            if (data & 0x80) != 0 {
                 return None;
             }
-            return match sc {
-                0x48 => Some(KeyEvent::Up),
-                0x50 => Some(KeyEvent::Down),
-                0x4B => Some(KeyEvent::Left),
-                0x4D => Some(KeyEvent::Right),
+            return match data {
+                0x48 => Some(Event::Char(b'w')),
+                0x50 => Some(Event::Char(b's')),
+                0x4B => Some(Event::Char(b'a')),
+                0x4D => Some(Event::Char(b'd')),
                 _ => None,
             };
         }
-        if sc == 0x2A || sc == 0x36 {
+        if data == 0x2A || data == 0x36 {
             SHIFT_DOWN = true;
             return None;
         }
-        if sc == 0xAA || sc == 0xB6 {
+        if data == 0xAA || data == 0xB6 {
             SHIFT_DOWN = false;
             return None;
         }
-        if (sc & 0x80) != 0 {
+        if (data & 0x80) != 0 {
             return None;
         }
-        scancode_to_ascii(sc, SHIFT_DOWN).map(KeyEvent::Byte)
+        scancode_to_ascii(data, SHIFT_DOWN).map(Event::Char)
     }
 }
 
-fn next_event() -> Option<KeyEvent> {
-    com1_read_event().or_else(ps2_try_event)
+#[inline(always)]
+const fn pack_rgb(rgb: (u8, u8, u8)) -> u32 {
+    ((rgb.0 as u32) << 16) | ((rgb.1 as u32) << 8) | (rgb.2 as u32)
+}
+
+unsafe fn bb_pixel(x: isize, y: isize, rgb: (u8, u8, u8)) {
+    let w = (FB_WIDTH as usize).min(MAX_W) as isize;
+    let h = (FB_HEIGHT as usize).min(MAX_H) as isize;
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return;
+    }
+    BACKBUF[(y as usize) * MAX_W + (x as usize)] = pack_rgb(rgb);
+}
+
+unsafe fn bb_rect(x0: isize, y0: isize, rw: usize, rh: usize, rgb: (u8, u8, u8)) {
+    let w = (FB_WIDTH as usize).min(MAX_W) as isize;
+    let h = (FB_HEIGHT as usize).min(MAX_H) as isize;
+    let sx0 = x0.max(0);
+    let sy0 = y0.max(0);
+    let sx1 = (x0 + rw as isize).min(w);
+    let sy1 = (y0 + rh as isize).min(h);
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return;
+    }
+    let val = pack_rgb(rgb);
+    for y in sy0 as usize..sy1 as usize {
+        let row = &mut BACKBUF[y * MAX_W + sx0 as usize..y * MAX_W + sx1 as usize];
+        row.fill(val);
+    }
+}
+
+unsafe fn bb_border(x0: isize, y0: isize, rw: usize, rh: usize, rgb: (u8, u8, u8)) {
+    let w = rw as isize;
+    let h = rh as isize;
+    for dx in 0..w {
+        bb_pixel(x0 + dx, y0, rgb);
+        bb_pixel(x0 + dx, y0 + h - 1, rgb);
+    }
+    for dy in 0..h {
+        bb_pixel(x0, y0 + dy, rgb);
+        bb_pixel(x0 + w - 1, y0 + dy, rgb);
+    }
 }
 
 fn glyph_8x8(ch: u8) -> [u8; 8] {
@@ -308,7 +527,22 @@ fn glyph_8x8(ch: u8) -> [u8; 8] {
     }
 }
 
-unsafe fn fb_pixel(x: usize, y: usize, rgb: (u8, u8, u8)) {
+unsafe fn bb_text(x: isize, y: isize, s: &str, fg: (u8, u8, u8)) {
+    let mut cx = x;
+    for &b in s.as_bytes() {
+        let g = glyph_8x8(b);
+        for r in 0..8isize {
+            for c in 0..8isize {
+                if (g[r as usize] & (1 << (7 - c))) != 0 {
+                    bb_pixel(cx + c, y + r, fg);
+                }
+            }
+        }
+        cx += 8;
+    }
+}
+
+unsafe fn vram_write_pixel(x: usize, y: usize, rgb_packed: u32) {
     let w = FB_WIDTH as usize;
     let h = FB_HEIGHT as usize;
     let s = FB_STRIDE as usize;
@@ -317,603 +551,599 @@ unsafe fn fb_pixel(x: usize, y: usize, rgb: (u8, u8, u8)) {
         return;
     }
     let ptr = (FB_ADDR as *mut u8).add(y.saturating_mul(s).saturating_add(x).saturating_mul(bpp));
+    let r = ((rgb_packed >> 16) & 0xFF) as u8;
+    let g = ((rgb_packed >> 8) & 0xFF) as u8;
+    let b = (rgb_packed & 0xFF) as u8;
     if FB_IS_BGR != 0 {
-        *ptr = rgb.2; *ptr.add(1) = rgb.1; *ptr.add(2) = rgb.0;
+        *ptr = b;
+        *ptr.add(1) = g;
+        *ptr.add(2) = r;
     } else {
-        *ptr = rgb.0; *ptr.add(1) = rgb.1; *ptr.add(2) = rgb.2;
+        *ptr = r;
+        *ptr.add(1) = g;
+        *ptr.add(2) = b;
     }
 }
 
-unsafe fn fb_rect(x0: usize, y0: usize, rw: usize, rh: usize, rgb: (u8, u8, u8)) {
-    let w = FB_WIDTH as usize;
-    let h = FB_HEIGHT as usize;
+unsafe fn vram_blit_rect(x0: isize, y0: isize, rw: isize, rh: isize, with_cursor: bool) {
+    let w = (FB_WIDTH as usize).min(MAX_W) as isize;
+    let h = (FB_HEIGHT as usize).min(MAX_H) as isize;
     if FB_ADDR == 0 || w == 0 || h == 0 {
         return;
     }
-    let x1 = x0.saturating_add(rw).min(w);
-    let y1 = y0.saturating_add(rh).min(h);
-    for y in y0..y1 {
-        for x in x0..x1 {
-            fb_pixel(x, y, rgb);
-        }
-    }
-}
-
-unsafe fn fb_scroll_up(lines: usize) {
-    let w = FB_WIDTH as usize;
-    let h = FB_HEIGHT as usize;
-    let s = FB_STRIDE as usize;
-    let bpp = FB_BPP as usize;
-    let top = TOP_LIMIT.min(h);
-    let px_shift = lines.saturating_mul(LINE_H);
-    if FB_ADDR == 0 || w == 0 || h <= top + px_shift || bpp < 3 {
+    let sx0 = x0.max(0);
+    let sy0 = y0.max(0);
+    let sx1 = (x0 + rw).min(w);
+    let sy1 = (y0 + rh).min(h);
+    if sx0 >= sx1 || sy0 >= sy1 {
         return;
     }
-    let row_bytes = w.saturating_mul(bpp);
-    let pitch_bytes = s.saturating_mul(bpp);
-    let base = FB_ADDR as *mut u8;
 
-    for y in top..(h - px_shift) {
-        let dst = base.add(y * pitch_bytes);
-        let src = base.add((y + px_shift) * pitch_bytes);
-        core::ptr::copy_nonoverlapping(src, dst, row_bytes);
-    }
-    fb_rect(0, h - px_shift, w, px_shift, (12, 14, 18));
-    CY = CY.saturating_sub(px_shift).max(top);
-}
-
-unsafe fn fb_clear(from_y: usize) {
-    let w = FB_WIDTH as usize;
-    let h = FB_HEIGHT as usize;
-    if FB_ADDR == 0 || w == 0 || h == 0 {
-        return;
-    }
-    let y0 = from_y.min(h);
-    fb_rect(0, y0, w, h - y0, (12, 14, 18));
-    CX = MARGIN_X;
-    CY = y0.max(MARGIN_X);
-}
-
-unsafe fn fb_draw_cursor(on: bool) {
-    let col = if on { (110, 220, 255) } else { (12, 14, 18) };
-    fb_rect(CX, CY + 8, 8, 2, col);
-}
-
-unsafe fn fb_char(ch: u8) {
-    let w = FB_WIDTH as usize;
-    let h = FB_HEIGHT as usize;
-    if FB_ADDR == 0 || w == 0 || h == 0 || ch == b'\r' {
-        return;
-    }
-    fb_draw_cursor(false);
-
-    if ch == b'\n' {
-        CX = MARGIN_X;
-        CY += LINE_H;
-        if CY + LINE_H >= h {
-            fb_scroll_up(2);
-        }
-        fb_draw_cursor(true);
-        return;
-    }
-    if ch == 0x08 {
-        if CX >= MARGIN_X + 8 {
-            CX -= 8;
-            fb_rect(CX, CY, 8, LINE_H, (12, 14, 18));
-        }
-        fb_draw_cursor(true);
-        return;
-    }
-    if CX + 8 >= w.saturating_sub(MARGIN_X) {
-        CX = MARGIN_X;
-        CY += LINE_H;
-        if CY + LINE_H >= h {
-            fb_scroll_up(2);
-        }
-    }
-    let g = glyph_8x8(ch);
-    for r in 0..8 {
-        for c in 0..8 {
-            if (g[r] & (1 << (7 - c))) != 0 {
-                fb_pixel(CX + c, CY + r, (225, 235, 245));
+    for y in sy0 as usize..sy1 as usize {
+        for x in sx0 as usize..sx1 as usize {
+            let mut col = BACKBUF[y * MAX_W + x];
+            if with_cursor {
+                let dx = x as isize - MOUSE_X;
+                let dy = y as isize - MOUSE_Y;
+                if dx >= 0 && dy >= 0 && dx < CUR_W && dy < CUR_H {
+                    if dx == dy || (dy == 0 && dx < 9) || (dx == 0 && dy < 9) {
+                        col = 0x00FF_FFFF;
+                    } else if dx > 0 && dx == dy + 1 && dx < 9 {
+                        col = 0x0010_141C;
+                    }
+                }
             }
+            vram_write_pixel(x, y, col);
         }
-    }
-    CX += 8;
-    fb_draw_cursor(true);
-}
-
-fn puts(s: &str) {
-    for &b in s.as_bytes() {
-        if b == b'\n' {
-            com1_write(b'\r');
-        }
-        com1_write(b);
-        unsafe { fb_char(b); }
     }
 }
 
-fn put_u64(mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = 0;
-    if n == 0 {
-        puts("0");
+unsafe fn render_scene_to_backbuf() {
+    let w = (FB_WIDTH as usize).min(MAX_W);
+    let h = (FB_HEIGHT as usize).min(MAX_H);
+    if w == 0 || h == 0 {
         return;
     }
-    while n > 0 {
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        i += 1;
-    }
-    while i > 0 {
-        i -= 1;
-        let b = buf[i];
-        com1_write(b);
-        unsafe { fb_char(b); }
-    }
-}
 
-fn put_hex_byte(b: u8) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let hi = HEX[(b >> 4) as usize];
-    let lo = HEX[(b & 0xF) as usize];
-    com1_write(hi);
-    com1_write(lo);
-    unsafe {
-        fb_char(hi);
-        fb_char(lo);
-    }
-}
+    bb_rect(0, 0, w, h, (16, 20, 28));
+    bb_rect(0, 0, w, TOPBAR_H, (26, 30, 40));
+    bb_text(10, 6, "SatsumaOS", (120, 205, 255));
 
-fn put_hex64(val: u64) {
-    puts("0x");
-    for i in (0..8).rev() {
-        put_hex_byte(((val >> (i * 8)) & 0xFF) as u8);
-    }
-}
-
-fn trim_ws(mut s: &[u8]) -> &[u8] {
-    while let Some(&b) = s.first() {
-        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' { s = &s[1..]; } else { break; }
-    }
-    while let Some(&b) = s.last() {
-        if b == b' ' || b == b'\t' || b == b'\r' || b == b'\n' { s = &s[..s.len() - 1]; } else { break; }
-    }
-    s
-}
-
-fn parse_hex_u64(s: &[u8]) -> Option<u64> {
-    let s = trim_ws(s);
-    let s = if s.len() >= 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X') {
-        &s[2..]
-    } else {
-        s
-    };
-    if s.is_empty() {
-        return None;
-    }
-    let mut val = 0u64;
-    for &b in s {
-        let d = match b {
-            b'0'..=b'9' => (b - b'0') as u64,
-            b'a'..=b'f' => (b - b'a' + 10) as u64,
-            b'A'..=b'F' => (b - b'A' + 10) as u64,
-            _ => return None,
+    let labels: [&str; 4] = ["Term", "SysMon", "Paint", "Snake"];
+    for (i, &lbl) in labels.iter().enumerate() {
+        let bx = (112 + i * 74) as isize;
+        let bw = lbl.len() * 8 + 12;
+        let is_top = Z_ORDER[3] == i && WINDOWS[i].open && !WINDOWS[i].minimized;
+        let bg = if is_top {
+            (55, 110, 175)
+        } else if WINDOWS[i].open {
+            (40, 46, 58)
+        } else {
+            (30, 34, 42)
         };
-        val = val.checked_mul(16)?.checked_add(d)?;
+        bb_rect(bx, 3, bw, 16, bg);
+        bb_text(bx + 6, 7, lbl, (235, 240, 248));
     }
-    Some(val)
+
+    for zi in 0..4 {
+        draw_window_to_backbuf(Z_ORDER[zi], zi == 3);
+    }
 }
 
-fn parse_dec_usize(s: &[u8]) -> Option<usize> {
-    let s = trim_ws(s);
-    if s.is_empty() {
-        return None;
-    }
-    let mut val = 0usize;
-    for &b in s {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add((b - b'0') as usize)?;
-    }
-    Some(val)
-}
-
-fn next_token<'a>(s: &'a [u8]) -> (&'a [u8], &'a [u8]) {
-    let s = trim_ws(s);
-    let mut i = 0;
-    while i < s.len() && s[i] != b' ' && s[i] != b'\t' {
-        i += 1;
-    }
-    (&s[..i], &s[i..])
-}
-
-fn history_push(line: &[u8]) {
-    let trimmed = trim_ws(line);
-    if trimmed.is_empty() {
+unsafe fn draw_window_to_backbuf(idx: usize, active: bool) {
+    let win = WINDOWS[idx];
+    if !win.open || win.minimized {
         return;
     }
-    let n = trimmed.len().min(LINE_CAP);
-    unsafe {
-        let slot = HIST_HEAD;
-        HISTORY[slot][..n].copy_from_slice(&trimmed[..n]);
-        HIST_LENS[slot] = n;
-        HIST_HEAD = (HIST_HEAD + 1) % HIST_CAP;
-        if HIST_COUNT < HIST_CAP {
-            HIST_COUNT += 1;
+
+    let border_col = if active { (90, 175, 255) } else { (65, 72, 86) };
+    let title_col = if active { (35, 65, 110) } else { (32, 36, 44) };
+
+    bb_rect(win.x, win.y, win.w, win.h, (18, 21, 28));
+    bb_rect(win.x, win.y, win.w, TITLE_H, title_col);
+    bb_border(win.x, win.y, win.w, win.h, border_col);
+
+    let title = match win.app {
+        AppKind::Terminal => "Terminal",
+        AppKind::SysMon => "SysMon",
+        AppKind::Paint => "Paint (1-5 col, C clr)",
+        AppKind::Snake => "Snake (WASD, R rst)",
+    };
+    bb_text(win.x + 8, win.y + 4, title, (240, 245, 255));
+
+    bb_rect(win.x + win.w as isize - 34, win.y + 3, 14, 11, (55, 62, 75));
+    bb_text(win.x + win.w as isize - 31, win.y + 4, "_", (220, 225, 235));
+    bb_rect(win.x + win.w as isize - 18, win.y + 3, 14, 11, (170, 50, 55));
+    bb_text(win.x + win.w as isize - 15, win.y + 4, "X", (255, 255, 255));
+
+    let bx = win.x + 8;
+    let by = win.y + TITLE_H as isize + 6;
+
+    match win.app {
+        AppKind::Terminal => {
+            for i in 0..TERM_COUNT {
+                let ly = by + (i * LINE_H) as isize;
+                if ly + 8 >= win.y + win.h as isize - 16 {
+                    break;
+                }
+                if let Ok(s) = core::str::from_utf8(&TERM_BUF[i][..TERM_LENS[i]]) {
+                    bb_text(bx, ly, s, (215, 230, 245));
+                }
+            }
+            let py = win.y + win.h as isize - 16;
+            bb_text(bx, py, "> ", (110, 230, 140));
+            if let Ok(s) = core::str::from_utf8(&TERM_INPUT[..TERM_IN_LEN]) {
+                bb_text(bx + 16, py, s, (255, 255, 255));
+                bb_rect(bx + 16 + (TERM_IN_LEN * 8) as isize, py, 8, 8, (110, 220, 255));
+            }
         }
-    }
-}
-
-fn history_get(back_idx: usize) -> Option<&'static [u8]> {
-    unsafe {
-        if back_idx == 0 || back_idx > HIST_COUNT {
-            return None;
+        AppKind::SysMon => {
+            bb_text(bx, by, "OS: SatsumaOS x86_64", (130, 225, 150));
+            bb_text(bx, by + 14, "WM: backbuf + dirty rect", (210, 220, 235));
+            bb_text(bx, by + 28, "INPUT: COM1 + PS/2 KB/MS", (180, 200, 240));
+            bb_rect(bx, by + 54, 220, 10, (40, 46, 58));
+            bb_rect(bx, by + 54, 156, 10, (85, 185, 250));
+            bb_text(bx, by + 74, "Drag titlebars smoothly", (140, 155, 180));
         }
-        let slot = (HIST_HEAD + HIST_CAP - back_idx) % HIST_CAP;
-        let len = HIST_LENS[slot];
-        Some(&HISTORY[slot][..len])
-    }
-}
-
-fn set_line_ui(buf: &mut [u8], len: &mut usize, new_line: &[u8]) {
-    while *len > 0 {
-        *len -= 1;
-        puts("\x08 \x08");
-    }
-    let n = new_line.len().min(buf.len());
-    buf[..n].copy_from_slice(&new_line[..n]);
-    *len = n;
-    for &b in &buf[..n] {
-        com1_write(b);
-        unsafe { fb_char(b); }
-    }
-}
-
-fn cmd_lspci() {
-    let mut found = 0u64;
-    for bus in 0u16..=255 {
-        for dev in 0u16..32 {
-            for func in 0u16..8 {
-                let addr: u32 = 0x8000_0000
-                    | ((bus as u32) << 16)
-                    | ((dev as u32) << 11)
-                    | ((func as u32) << 8);
-                unsafe {
-                    outl(0xCF8, addr);
-                    let id = inl(0xCFC);
-                    if id != 0xFFFF_FFFF && (id & 0xFFFF) != 0xFFFF {
-                        let vendor = (id & 0xFFFF) as u16;
-                        let device = ((id >> 16) & 0xFFFF) as u16;
-                        put_hex_byte(bus as u8);
-                        puts(":");
-                        put_hex_byte(dev as u8);
-                        puts(".");
-                        put_u64(func as u64);
-                        puts(" ");
-                        put_hex_byte((vendor >> 8) as u8);
-                        put_hex_byte((vendor & 0xFF) as u8);
-                        puts(":");
-                        put_hex_byte((device >> 8) as u8);
-                        put_hex_byte((device & 0xFF) as u8);
-                        puts("\n");
-                        found += 1;
-                        if found >= 16 {
-                            return;
-                        }
+        AppKind::Paint => {
+            for c in 1..=5u8 {
+                let px = bx + ((c - 1) as isize) * 20;
+                bb_rect(px, by, 16, 12, paint_color_rgb(c));
+                if PAINT_COLOR == c {
+                    bb_border(px - 1, by - 1, 18, 14, (255, 255, 255));
+                }
+            }
+            let cy0 = by + 18;
+            for py in 0..PAINT_H {
+                for px in 0..PAINT_W {
+                    let v = PAINT_CANVAS[py * PAINT_W + px];
+                    if v != 0 {
+                        bb_pixel(bx + px as isize, cy0 + py as isize, paint_color_rgb(v));
                     }
                 }
             }
+            bb_border(bx, cy0, PAINT_W, PAINT_H, (85, 95, 115));
         }
-    }
-}
-
-fn cmd_colors() {
-    let palette: [(u8, u8, u8); 8] = [
-        (220, 40, 40),
-        (40, 220, 70),
-        (50, 120, 240),
-        (235, 215, 50),
-        (210, 60, 220),
-        (50, 220, 220),
-        (240, 240, 240),
-        (90, 95, 110),
-    ];
-    unsafe {
-        let w = (FB_WIDTH as usize).saturating_sub(MARGIN_X * 2);
-        let y = CY + 4;
-        if w >= 8 {
-            let sw = w / palette.len();
-            for (i, &rgb) in palette.iter().enumerate() {
-                fb_rect(MARGIN_X + i * sw, y, sw, 18, rgb);
-            }
-            CY = y + 24;
-            CX = MARGIN_X;
-            fb_draw_cursor(true);
-        }
-    }
-    puts("RGB test bar drawn\n");
-}
-
-fn cmd_bars() {
-    unsafe {
-        let w = ((FB_WIDTH as usize).saturating_sub(MARGIN_X * 2)).min(320);
-        let y0 = CY + 4;
-        if w > 20 {
-            let pcts = [25usize, 60usize, 100usize];
-            let cols = [(90, 180, 250), (235, 190, 60), (90, 230, 120)];
-            for (idx, &p) in pcts.iter().enumerate() {
-                let y = y0 + idx * 16;
-                fb_rect(MARGIN_X, y, w, 10, (40, 45, 58));
-                fb_rect(MARGIN_X, y, (w * p) / 100, 10, cols[idx]);
-            }
-            CY = y0 + 54;
-            CX = MARGIN_X;
-            fb_draw_cursor(true);
-        }
-    }
-    puts("Progress bars drawn\n");
-}
-
-fn cmd_snake() {
-    puts("Snake: WASD/Arrows move, Q quit\n");
-    unsafe {
-        let w = FB_WIDTH as usize;
-        let h = FB_HEIGHT as usize;
-        if FB_ADDR == 0 || w < 200 || h < 200 {
-            puts("Framebuffer too small\n");
-            return;
-        }
-        let arena_x = MARGIN_X;
-        let arena_y = (CY + 6).min(h.saturating_sub(120));
-        let cell = 12usize;
-        let cols = ((w.saturating_sub(arena_x * 2)) / cell).clamp(8, 36);
-        let rows = ((h.saturating_sub(arena_y + 12)) / cell).clamp(8, 22);
-        let aw = cols * cell;
-        let ah = rows * cell;
-
-        fb_rect(arena_x, arena_y, aw, ah, (18, 22, 30));
-
-        let mut sx = (cols / 2) as isize;
-        let mut sy = (rows / 2) as isize;
-        let mut dx = 1isize;
-        let mut dy = 0isize;
-        let mut fx = ((cols * 3) / 4) as isize;
-        let mut fy = (rows / 2) as isize;
-        let mut score = 0u64;
-        let mut rng = 0x1234_5678_9ABC_DEF0u64;
-
-        loop {
-            for _ in 0..80_000 {
-                if let Some(ev) = next_event() {
-                    match ev {
-                        KeyEvent::Up | KeyEvent::Byte(b'w') | KeyEvent::Byte(b'W') => {
-                            if dy != 1 { dx = 0; dy = -1; }
-                        }
-                        KeyEvent::Down | KeyEvent::Byte(b's') | KeyEvent::Byte(b'S') => {
-                            if dy != -1 { dx = 0; dy = 1; }
-                        }
-                        KeyEvent::Left | KeyEvent::Byte(b'a') | KeyEvent::Byte(b'A') => {
-                            if dx != 1 { dx = -1; dy = 0; }
-                        }
-                        KeyEvent::Right | KeyEvent::Byte(b'd') | KeyEvent::Byte(b'D') => {
-                            if dx != -1 { dx = 1; dy = 0; }
-                        }
-                        KeyEvent::Byte(b'q') | KeyEvent::Byte(b'Q') => {
-                            fb_rect(arena_x, arena_y, aw, ah, (12, 14, 18));
-                            CX = MARGIN_X;
-                            CY = arena_y;
-                            fb_draw_cursor(true);
-                            puts("Snake exited (score=");
-                            put_u64(score);
-                            puts(")\n");
-                            return;
-                        }
-                        _ => {}
-                    }
+        AppKind::Snake => {
+            let cell = 12isize;
+            let aw = 18 * cell;
+            let ah = 12 * cell;
+            bb_rect(bx, by, aw as usize, ah as usize, (12, 16, 22));
+            bb_border(bx, by, aw as usize, ah as usize, (70, 90, 120));
+            bb_rect(
+                bx + SNAKE_FX * cell + 2,
+                by + SNAKE_FY * cell + 2,
+                (cell - 4) as usize,
+                (cell - 4) as usize,
+                (235, 75, 85),
+            );
+            bb_rect(
+                bx + SNAKE_SX * cell + 1,
+                by + SNAKE_SY * cell + 1,
+                (cell - 2) as usize,
+                (cell - 2) as usize,
+                (90, 235, 130),
+            );
+            bb_text(bx, by + ah + 6, "SCORE: ", (200, 215, 235));
+            let mut sc = SNAKE_SCORE;
+            let mut digits = [b'0'; 8];
+            let mut idx_d = 8usize;
+            if sc == 0 {
+                idx_d -= 1;
+            } else {
+                while sc > 0 && idx_d > 0 {
+                    idx_d -= 1;
+                    digits[idx_d] = b'0' + (sc % 10) as u8;
+                    sc /= 10;
                 }
-                core::hint::spin_loop();
             }
-
-            fb_rect(arena_x + (sx as usize) * cell + 1, arena_y + (sy as usize) * cell + 1, cell - 2, cell - 2, (18, 22, 30));
-            sx += dx;
-            sy += dy;
-            if sx < 0 { sx = (cols - 1) as isize; }
-            if sx >= cols as isize { sx = 0; }
-            if sy < 0 { sy = (rows - 1) as isize; }
-            if sy >= rows as isize { sy = 0; }
-
-            if sx == fx && sy == fy {
-                score += 1;
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                fx = ((rng >> 16) % (cols as u64)) as isize;
-                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-                fy = ((rng >> 16) % (rows as u64)) as isize;
-            }
-
-            fb_rect(arena_x + (fx as usize) * cell + 2, arena_y + (fy as usize) * cell + 2, cell - 4, cell - 4, (240, 80, 90));
-            fb_rect(arena_x + (sx as usize) * cell + 1, arena_y + (sy as usize) * cell + 1, cell - 2, cell - 2, (90, 235, 130));
+            let s = core::str::from_utf8_unchecked(&digits[idx_d..]);
+            bb_text(bx + 56, by + ah + 6, s, (250, 220, 90));
         }
     }
 }
 
-fn run_cmd(line: &[u8]) {
-    let (cmd, rest) = next_token(line);
+fn term_push_line(line: &[u8]) {
+    unsafe {
+        let n = line.len().min(LINE_CAP);
+        if TERM_COUNT < TERM_LINES {
+            TERM_BUF[TERM_COUNT][..n].copy_from_slice(&line[..n]);
+            TERM_LENS[TERM_COUNT] = n;
+            TERM_COUNT += 1;
+        } else {
+            for i in 1..TERM_LINES {
+                TERM_BUF[i - 1] = TERM_BUF[i];
+                TERM_LENS[i - 1] = TERM_LENS[i];
+            }
+            TERM_BUF[TERM_LINES - 1][..n].copy_from_slice(&line[..n]);
+            TERM_LENS[TERM_LINES - 1] = n;
+        }
+        SCENE_DIRTY = true;
+    }
+    com1_puts(core::str::from_utf8(line).unwrap_or(""));
+    com1_puts("\n");
+}
+
+fn term_push_str(s: &str) {
+    term_push_line(s.as_bytes());
+}
+
+fn term_init_once() {
+    unsafe {
+        if !TERM_INITED {
+            TERM_INITED = true;
+            term_push_str("SatsumaOS term v0.3");
+            term_push_str("Type 'help' for commands.");
+        }
+    }
+}
+
+fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+unsafe fn bring_to_front(win_idx: usize) {
+    let mut pos = None;
+    for (i, &w) in Z_ORDER.iter().enumerate() {
+        if w == win_idx {
+            pos = Some(i);
+            break;
+        }
+    }
+    if let Some(p) = pos {
+        for i in p..3 {
+            Z_ORDER[i] = Z_ORDER[i + 1];
+        }
+        Z_ORDER[3] = win_idx;
+    }
+}
+
+fn open_app(kind: AppKind) {
+    unsafe {
+        let idx = kind as usize;
+        WINDOWS[idx].open = true;
+        WINDOWS[idx].minimized = false;
+        bring_to_front(idx);
+        SCENE_DIRTY = true;
+    }
+}
+
+fn term_run_cmd(line: &[u8]) {
+    let mut start = 0;
+    while start < line.len() && (line[start] == b' ' || line[start] == b'\t') {
+        start += 1;
+    }
+    let mut end = line.len();
+    while end > start && (line[end - 1] == b' ' || line[end - 1] == b'\t') {
+        end -= 1;
+    }
+    let cmd = &line[start..end];
     if cmd.is_empty() {
         return;
     }
 
-    if cmd == b"help" {
-        puts("Shell: help, clear, echo <msg>, info, fb\n");
-        puts("HW:    lspci, peek <addr>, poke <addr> <hex>, inb <port>, outb <port> <hex>\n");
-        puts("GFX:   colors, bars, rect <x> <y> <w> <h> <rgb>, snake, panic, reboot\n");
-    } else if cmd == b"clear" {
-        com1_write(0x1B);
-        puts("[2J[H");
+    if eq_bytes(cmd, b"help") {
+        term_push_str("help clear echo <x> open <sysmon|paint|snake> reboot");
+    } else if eq_bytes(cmd, b"clear") {
         unsafe {
-            TOP_LIMIT = MARGIN_X;
-            fb_clear(MARGIN_X);
+            TERM_COUNT = 0;
+            SCENE_DIRTY = true;
         }
-    } else if cmd == b"echo" {
-        let msg = trim_ws(rest);
-        if let Ok(txt) = core::str::from_utf8(msg) {
-            puts(txt);
-            puts("\n");
+    } else if cmd.len() > 5 && &cmd[..5] == b"echo " {
+        if let Ok(s) = core::str::from_utf8(&cmd[5..]) {
+            term_push_str(s);
         }
-    } else if cmd == b"info" {
-        puts("pid=1 name=/sbin/init arch=x86_64 io=com1+ps2 hist=8\n");
-    } else if cmd == b"fb" {
-        unsafe {
-            puts("fb="); put_hex64(FB_ADDR);
-            puts(" "); put_u64(FB_WIDTH); puts("x"); put_u64(FB_HEIGHT);
-            puts(" bpp="); put_u64(FB_BPP); puts("\n");
+    } else if cmd.len() > 5 && &cmd[..5] == b"open " {
+        let arg = &cmd[5..];
+        if eq_bytes(arg, b"sysmon") {
+            open_app(AppKind::SysMon);
+            term_push_str("opened sysmon");
+        } else if eq_bytes(arg, b"paint") {
+            open_app(AppKind::Paint);
+            term_push_str("opened paint");
+        } else if eq_bytes(arg, b"snake") {
+            open_app(AppKind::Snake);
+            term_push_str("opened snake");
+        } else {
+            term_push_str("apps: sysmon, paint, snake");
         }
-    } else if cmd == b"lspci" {
-        cmd_lspci();
-    } else if cmd == b"peek" {
-        let (a_tok, _) = next_token(rest);
-        match parse_hex_u64(a_tok) {
-            Some(addr) => unsafe {
-                let val = core::ptr::read_volatile(addr as *const u8);
-                put_hex64(addr); puts(" -> "); put_hex_byte(val); puts("\n");
-            },
-            None => puts("Usage: peek <hex_addr>\n"),
-        }
-    } else if cmd == b"poke" {
-        let (a_tok, r2) = next_token(rest);
-        let (v_tok, _) = next_token(r2);
-        match (parse_hex_u64(a_tok), parse_hex_u64(v_tok)) {
-            (Some(addr), Some(val)) => unsafe {
-                core::ptr::write_volatile(addr as *mut u8, val as u8);
-                puts("OK\n");
-            },
-            _ => puts("Usage: poke <hex_addr> <hex_byte>\n"),
-        }
-    } else if cmd == b"inb" {
-        let (p_tok, _) = next_token(rest);
-        match parse_hex_u64(p_tok) {
-            Some(port) => unsafe {
-                let val = inb(port as u16);
-                puts("port "); put_hex_byte(((port >> 8) & 0xFF) as u8); put_hex_byte((port & 0xFF) as u8);
-                puts(" -> "); put_hex_byte(val); puts("\n");
-            },
-            None => puts("Usage: inb <hex_port>\n"),
-        }
-    } else if cmd == b"outb" {
-        let (p_tok, r2) = next_token(rest);
-        let (v_tok, _) = next_token(r2);
-        match (parse_hex_u64(p_tok), parse_hex_u64(v_tok)) {
-            (Some(port), Some(val)) => unsafe {
-                outb(port as u16, val as u8);
-                puts("OK\n");
-            },
-            _ => puts("Usage: outb <hex_port> <hex_byte>\n"),
-        }
-    } else if cmd == b"colors" {
-        cmd_colors();
-    } else if cmd == b"bars" {
-        cmd_bars();
-    } else if cmd == b"rect" {
-        let (t1, r1) = next_token(rest);
-        let (t2, r2) = next_token(r1);
-        let (t3, r3) = next_token(r2);
-        let (t4, r4) = next_token(r3);
-        let (t5, _) = next_token(r4);
-        match (
-            parse_dec_usize(t1),
-            parse_dec_usize(t2),
-            parse_dec_usize(t3),
-            parse_dec_usize(t4),
-            parse_hex_u64(t5),
-        ) {
-            (Some(x), Some(y), Some(rw), Some(rh), Some(rgb)) => unsafe {
-                let col = (((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8);
-                fb_rect(x, y, rw, rh, col);
-                puts("Rect drawn\n");
-            },
-            _ => puts("Usage: rect <x> <y> <w> <h> <hex_rgb>\n"),
-        }
-    } else if cmd == b"snake" {
-        cmd_snake();
-    } else if cmd == b"panic" {
-        panic!("manual init test panic");
-    } else if cmd == b"reboot" {
-        puts("Rebooting system...\n");
+    } else if eq_bytes(cmd, b"reboot") {
+        term_push_str("rebooting...");
         unsafe { outb(0x64, 0xFE); }
-        loop { unsafe { asm!("cli", "hlt", options(nomem, nostack)); } }
+        loop {
+            unsafe { asm!("cli", "hlt", options(nomem, nostack)); }
+        }
     } else {
-        puts("Unknown command. Type 'help'.\n");
+        term_push_str("unknown cmd (try 'help')");
+    }
+}
+
+fn term_key(ch: u8) {
+    unsafe {
+        if ch == b'\n' || ch == b'\r' {
+            let mut line = [0u8; LINE_CAP + 3];
+            line[0] = b'>';
+            line[1] = b' ';
+            let n = TERM_IN_LEN.min(LINE_CAP);
+            line[2..2 + n].copy_from_slice(&TERM_INPUT[..n]);
+            term_push_line(&line[..2 + n]);
+            term_run_cmd(&TERM_INPUT[..n]);
+            TERM_IN_LEN = 0;
+            SCENE_DIRTY = true;
+        } else if ch == 0x08 || ch == 0x7F {
+            if TERM_IN_LEN > 0 {
+                TERM_IN_LEN -= 1;
+                SCENE_DIRTY = true;
+            }
+        } else if TERM_IN_LEN < LINE_CAP && (ch.is_ascii_graphic() || ch == b' ') {
+            TERM_INPUT[TERM_IN_LEN] = ch;
+            TERM_IN_LEN += 1;
+            SCENE_DIRTY = true;
+        }
+    }
+}
+
+fn snake_step() {
+    unsafe {
+        SNAKE_TICK = SNAKE_TICK.wrapping_add(1);
+        if (SNAKE_TICK % 24) != 0 {
+            return;
+        }
+        let cols = 18isize;
+        let rows = 12isize;
+        SNAKE_SX += SNAKE_DX;
+        SNAKE_SY += SNAKE_DY;
+        if SNAKE_SX < 0 { SNAKE_SX = cols - 1; }
+        if SNAKE_SX >= cols { SNAKE_SX = 0; }
+        if SNAKE_SY < 0 { SNAKE_SY = rows - 1; }
+        if SNAKE_SY >= rows { SNAKE_SY = 0; }
+
+        if SNAKE_SX == SNAKE_FX && SNAKE_SY == SNAKE_FY {
+            SNAKE_SCORE += 1;
+            SNAKE_RNG = SNAKE_RNG.wrapping_mul(6364136223846793005).wrapping_add(1);
+            SNAKE_FX = ((SNAKE_RNG >> 16) % (cols as u64)) as isize;
+            SNAKE_RNG = SNAKE_RNG.wrapping_mul(6364136223846793005).wrapping_add(1);
+            SNAKE_FY = ((SNAKE_RNG >> 16) % (rows as u64)) as isize;
+        }
+        SCENE_DIRTY = true;
+    }
+}
+
+fn handle_key(ch: u8) {
+    unsafe {
+        let top_idx = Z_ORDER[3];
+        if !WINDOWS[top_idx].open || WINDOWS[top_idx].minimized {
+            return;
+        }
+        match WINDOWS[top_idx].app {
+            AppKind::Terminal => term_key(ch),
+            AppKind::Snake => match ch {
+                b'w' | b'W' => if SNAKE_DY != 1 { SNAKE_DX = 0; SNAKE_DY = -1; },
+                b's' | b'S' => if SNAKE_DY != -1 { SNAKE_DX = 0; SNAKE_DY = 1; },
+                b'a' | b'A' => if SNAKE_DX != 1 { SNAKE_DX = -1; SNAKE_DY = 0; },
+                b'd' | b'D' => if SNAKE_DX != -1 { SNAKE_DX = 1; SNAKE_DY = 0; },
+                b'r' | b'R' => {
+                    SNAKE_SX = 8; SNAKE_SY = 6; SNAKE_DX = 1; SNAKE_DY = 0; SNAKE_SCORE = 0;
+                    SCENE_DIRTY = true;
+                }
+                _ => {}
+            },
+            AppKind::Paint => match ch {
+                b'c' | b'C' => {
+                    PAINT_CANVAS = [0; PAINT_W * PAINT_H];
+                    SCENE_DIRTY = true;
+                }
+                b'1'..=b'5' => {
+                    PAINT_COLOR = ch - b'0';
+                    SCENE_DIRTY = true;
+                }
+                _ => {}
+            },
+            AppKind::SysMon => {}
+        }
+    }
+}
+
+fn paint_color_rgb(idx: u8) -> (u8, u8, u8) {
+    match idx {
+        1 => (235, 70, 70),
+        2 => (70, 225, 110),
+        3 => (80, 150, 250),
+        4 => (240, 210, 60),
+        5 => (235, 240, 248),
+        _ => (22, 26, 34),
+    }
+}
+
+fn handle_mouse_down(mx: isize, my: isize) {
+    unsafe {
+        if my < TOPBAR_H as isize {
+            let labels: [&str; 4] = ["Term", "SysMon", "Paint", "Snake"];
+            for (i, &lbl) in labels.iter().enumerate() {
+                let bx = (112 + i * 74) as isize;
+                let bw = (lbl.len() * 8 + 12) as isize;
+                if mx >= bx && mx < bx + bw && my >= 3 && my < 19 {
+                    let w = &mut WINDOWS[i];
+                    if !w.open {
+                        w.open = true;
+                        w.minimized = false;
+                    } else if w.minimized {
+                        w.minimized = false;
+                    } else if Z_ORDER[3] == i {
+                        w.minimized = true;
+                    }
+                    bring_to_front(i);
+                    SCENE_DIRTY = true;
+                    return;
+                }
+            }
+            return;
+        }
+
+        for zi in (0..4).rev() {
+            let idx = Z_ORDER[zi];
+            let w = WINDOWS[idx];
+            if !w.open || w.minimized {
+                continue;
+            }
+            let x1 = w.x + w.w as isize;
+            let y1 = w.y + w.h as isize;
+            if mx >= w.x && mx < x1 && my >= w.y && my < y1 {
+                bring_to_front(idx);
+                SCENE_DIRTY = true;
+
+                let close_x = x1 - 18;
+                let min_x = x1 - 34;
+                if my >= w.y + 3 && my < w.y + 14 {
+                    if mx >= close_x && mx < close_x + 14 {
+                        WINDOWS[idx].open = false;
+                        return;
+                    }
+                    if mx >= min_x && mx < min_x + 14 {
+                        WINDOWS[idx].minimized = true;
+                        return;
+                    }
+                    DRAG_WIN = Some(idx);
+                    DRAG_OFF_X = mx - w.x;
+                    DRAG_OFF_Y = my - w.y;
+                    return;
+                }
+
+                if w.app == AppKind::Paint {
+                    let cx = mx - (w.x + 8);
+                    let cy = my - (w.y + TITLE_H as isize + 24);
+                    if cx >= 0 && cy >= 0 && (cx as usize) < PAINT_W && (cy as usize) < PAINT_H {
+                        for dy in -1..=1 {
+                            for dx in -1..=1 {
+                                let px = cx + dx;
+                                let py = cy + dy;
+                                if px >= 0 && py >= 0 && (px as usize) < PAINT_W && (py as usize) < PAINT_H {
+                                    PAINT_CANVAS[(py as usize) * PAINT_W + (px as usize)] = PAINT_COLOR;
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
     }
 }
 
 #[no_mangle]
-pub extern "C" fn shell_main() -> ! {
-    puts("[    0.000042] init: console ready (COM1 + PS/2)\n");
-    puts("[  OK  ] Started /sbin/init shell\n");
-    puts("init# ");
-
-    let mut buf = [0u8; LINE_CAP];
-    let mut len = 0usize;
-    let mut hist_pos = 0usize;
+pub extern "C" fn comp_main() -> ! {
+    term_init_once();
+    unsafe {
+        mouse_init();
+        render_scene_to_backbuf();
+        let w = (FB_WIDTH as usize).min(MAX_W) as isize;
+        let h = (FB_HEIGHT as usize).min(MAX_H) as isize;
+        vram_blit_rect(0, 0, w, h, true);
+        PREV_MOUSE_X = MOUSE_X;
+        PREV_MOUSE_Y = MOUSE_Y;
+        SCENE_DIRTY = false;
+    }
 
     loop {
-        if let Some(ev) = next_event() {
-            match ev {
-                KeyEvent::Up => {
-                    let next_pos = hist_pos + 1;
-                    if let Some(entry) = history_get(next_pos) {
-                        hist_pos = next_pos;
-                        set_line_ui(&mut buf, &mut len, entry);
-                    }
-                }
-                KeyEvent::Down => {
-                    if hist_pos > 1 {
-                        hist_pos -= 1;
-                        if let Some(entry) = history_get(hist_pos) {
-                            set_line_ui(&mut buf, &mut len, entry);
+        let mut mouse_moved = false;
+
+        while let Some(ev) = poll_event() {
+            unsafe {
+                match ev {
+                    Event::Char(b) => handle_key(b),
+                    Event::MouseMove => {
+                        mouse_moved = true;
+                        if let Some(d_idx) = DRAG_WIN {
+                            let old_x = WINDOWS[d_idx].x;
+                            let old_y = WINDOWS[d_idx].y;
+                            let ow = WINDOWS[d_idx].w as isize;
+                            let oh = WINDOWS[d_idx].h as isize;
+                            let nx = (MOUSE_X - DRAG_OFF_X).max(0);
+                            let ny = (MOUSE_Y - DRAG_OFF_Y).max(TOPBAR_H as isize);
+                            if nx != old_x || ny != old_y {
+                                WINDOWS[d_idx].x = nx;
+                                WINDOWS[d_idx].y = ny;
+                                render_scene_to_backbuf();
+                                let ux0 = old_x.min(nx);
+                                let uy0 = old_y.min(ny);
+                                let ux1 = (old_x + ow).max(nx + ow);
+                                let uy1 = (old_y + oh).max(ny + oh);
+                                vram_blit_rect(ux0, uy0, ux1 - ux0, uy1 - uy0, true);
+                                PREV_MOUSE_X = MOUSE_X;
+                                PREV_MOUSE_Y = MOUSE_Y;
+                                SCENE_DIRTY = false;
+                            }
+                        } else if (MOUSE_BTN & 0x01) != 0 {
+                            let top_idx = Z_ORDER[3];
+                            let w = WINDOWS[top_idx];
+                            if w.open && !w.minimized && w.app == AppKind::Paint {
+                                let cx = MOUSE_X - (w.x + 8);
+                                let cy = MOUSE_Y - (w.y + TITLE_H as isize + 24);
+                                if cx >= 0 && cy >= 0 && (cx as usize) < PAINT_W && (cy as usize) < PAINT_H {
+                                    PAINT_CANVAS[(cy as usize) * PAINT_W + (cx as usize)] = PAINT_COLOR;
+                                    SCENE_DIRTY = true;
+                                }
+                            }
                         }
-                    } else if hist_pos == 1 {
-                        hist_pos = 0;
-                        set_line_ui(&mut buf, &mut len, &[]);
                     }
-                }
-                KeyEvent::Left | KeyEvent::Right => {}
-                KeyEvent::Byte(b) => {
-                    if b == b'\n' || b == b'\r' {
-                        puts("\n");
-                        let line_slice = &buf[..len];
-                        history_push(line_slice);
-                        run_cmd(line_slice);
-                        len = 0;
-                        hist_pos = 0;
-                        puts("init# ");
-                    } else if b == 0x08 || b == 0x7F {
-                        if len > 0 {
-                            len -= 1;
-                            puts("\x08 \x08");
+                    Event::MouseDown(btn) => {
+                        if (btn & 0x01) != 0 {
+                            handle_mouse_down(MOUSE_X, MOUSE_Y);
                         }
-                    } else if len < buf.len() && (b.is_ascii_graphic() || b == b' ') {
-                        buf[len] = b;
-                        len += 1;
-                        com1_write(b);
-                        unsafe { fb_char(b); }
+                    }
+                    Event::MouseUp(btn) => {
+                        if (btn & 0x01) == 0 {
+                            DRAG_WIN = None;
+                        }
                     }
                 }
             }
-        } else {
-            core::hint::spin_loop();
         }
+
+        unsafe {
+            let snake_active = WINDOWS[AppKind::Snake as usize].open
+                && !WINDOWS[AppKind::Snake as usize].minimized;
+            if snake_active {
+                snake_step();
+            }
+
+            if SCENE_DIRTY {
+                render_scene_to_backbuf();
+                let w = (FB_WIDTH as usize).min(MAX_W) as isize;
+                let h = (FB_HEIGHT as usize).min(MAX_H) as isize;
+                vram_blit_rect(0, 0, w, h, true);
+                PREV_MOUSE_X = MOUSE_X;
+                PREV_MOUSE_Y = MOUSE_Y;
+                SCENE_DIRTY = false;
+            } else if mouse_moved && (MOUSE_X != PREV_MOUSE_X || MOUSE_Y != PREV_MOUSE_Y) {
+                vram_blit_rect(PREV_MOUSE_X, PREV_MOUSE_Y, CUR_W, CUR_H, false);
+                vram_blit_rect(MOUSE_X, MOUSE_Y, CUR_W, CUR_H, true);
+                PREV_MOUSE_X = MOUSE_X;
+                PREV_MOUSE_Y = MOUSE_Y;
+            }
+        }
+
+        core::hint::spin_loop();
     }
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    puts("\n[INIT PANIC] ");
+    com1_puts("\n[SatsumaOS COMP PANIC] ");
     if let Some(m) = info.message().as_str() {
-        puts(m);
+        com1_puts(m);
     }
-    puts("\n");
+    com1_puts("\n");
     loop {
         unsafe { asm!("cli", "hlt", options(nomem, nostack)); }
     }
